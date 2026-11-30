@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 from contextlib import asynccontextmanager
+from typing import AsyncGenerator
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
@@ -19,6 +20,7 @@ from fastapi.responses import StreamingResponse
 
 from agents.base import get_http_client
 from agents.orchestrator_pipeline import run_pipeline, run_refine_pipeline
+from agents.streaming import stream_with_cancellation
 from agents.workspace_chat import run_workspace_chat
 from models.schemas import AgentChatRequest, AgentRefineRequest, AgentRunRequest, HealthResponse
 
@@ -75,6 +77,58 @@ app.add_middleware(
 
 
 # ---------------------------------------------------------------------------
+# SSE plumbing
+# ---------------------------------------------------------------------------
+
+# Headers that disable proxy/Nginx buffering so events reach the browser live.
+_SSE_HEADERS = {
+    "X-Accel-Buffering": "no",
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+}
+
+
+def _sse_response(
+    pipeline: AsyncGenerator[dict, None],
+    request: Request,
+    *,
+    stream_name: str,
+) -> StreamingResponse:
+    """Wrap a pipeline generator as a cancellation-aware SSE response.
+
+    Every event is JSON-serialized onto a ``data:`` line. The stream stops early
+    if the client disconnects (``request.is_disconnected``), and any unhandled
+    pipeline error is surfaced as a terminal ``error`` + ``done`` pair rather
+    than a broken connection. Internal-only keys (``_full_text``) are stripped.
+    """
+
+    async def event_stream():
+        guarded = stream_with_cancellation(pipeline, request.is_disconnected)
+        try:
+            async for event in guarded:
+                event.pop("_full_text", None)
+                yield f"data: {json.dumps(event)}\n\n"
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Unhandled error in %s stream", stream_name)
+            yield (
+                "data: "
+                + json.dumps({
+                    "type": "error",
+                    "agent": "Pipeline",
+                    "message": f"Internal server error: {exc}",
+                })
+                + "\n\n"
+            )
+            yield 'data: {"type": "done"}\n\n'
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers=_SSE_HEADERS,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
 
@@ -97,86 +151,50 @@ async def health() -> HealthResponse:
 
 
 @app.post("/agent/run", tags=["Agent"])
-async def agent_run(request: AgentRunRequest) -> StreamingResponse:
+async def agent_run(body: AgentRunRequest, request: Request) -> StreamingResponse:
     """
     Run the full Om Agent pipeline and stream progress as Server-Sent Events.
 
     The client should open this as an EventSource (or read the body as a stream).
     Each event is a JSON object on a `data:` line followed by a blank line.
+    Disconnecting the request cancels the pipeline.
     """
-    if not request.api_key or request.api_key.strip() == "":
+    if not body.api_key or body.api_key.strip() == "":
         raise HTTPException(
             status_code=400,
             detail="api_key is required. Please provide your Gemini or Groq API key.",
         )
 
-    async def event_stream():
-        try:
-            async for event in run_pipeline(
-                user_prompt=request.prompt,
-                api_key=request.api_key.strip(),
-                provider=request.provider,
-                mode=request.mode,
-            ):
-                # Strip internal-only keys before sending to client
-                event.pop("_full_text", None)
-                yield f"data: {json.dumps(event)}\n\n"
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Unhandled error in event stream")
-            error_event = {
-                "type": "error",
-                "agent": "Pipeline",
-                "message": f"Internal server error: {exc}",
-            }
-            yield f"data: {json.dumps(error_event)}\n\n"
-            yield 'data: {"type": "done"}\n\n'
-
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={
-            # Disable buffering on proxies / Nginx
-            "X-Accel-Buffering": "no",
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-        },
+    pipeline = run_pipeline(
+        user_prompt=body.prompt,
+        api_key=body.api_key.strip(),
+        provider=body.provider,
+        mode=body.mode,
     )
+    return _sse_response(pipeline, request, stream_name="run")
 
 
 @app.post("/agent/refine", tags=["Agent"])
-async def agent_refine(request: AgentRefineRequest) -> StreamingResponse:
+async def agent_refine(body: AgentRefineRequest, request: Request) -> StreamingResponse:
     """
     Refine an existing project. Takes current files + a refinement instruction,
-    runs only Coder + Reviewer to apply the changes.
+    runs only Coder + Reviewer to apply the changes. Disconnecting cancels it.
     """
-    if not request.api_key or request.api_key.strip() == "":
+    if not body.api_key or body.api_key.strip() == "":
         raise HTTPException(status_code=400, detail="api_key is required.")
 
-    async def event_stream():
-        try:
-            async for event in run_refine_pipeline(
-                refinement_prompt=request.prompt,
-                current_files=request.files,
-                conversation=request.conversation,
-                api_key=request.api_key.strip(),
-                provider=request.provider,
-            ):
-                event.pop("_full_text", None)
-                yield f"data: {json.dumps(event)}\n\n"
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Unhandled error in refine stream")
-            yield f'data: {json.dumps({"type": "error", "agent": "Pipeline", "message": str(exc)})}\n\n'
-            yield 'data: {"type": "done"}\n\n'
-
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache", "Connection": "keep-alive"},
+    pipeline = run_refine_pipeline(
+        refinement_prompt=body.prompt,
+        current_files=body.files,
+        conversation=body.conversation,
+        api_key=body.api_key.strip(),
+        provider=body.provider,
     )
+    return _sse_response(pipeline, request, stream_name="refine")
 
 
 @app.post("/agent/chat", tags=["Agent"])
-async def agent_chat(request: AgentChatRequest) -> StreamingResponse:
+async def agent_chat(body: AgentChatRequest, request: Request) -> StreamingResponse:
     """
     Unified workspace conversation endpoint.
     Agent decides what to do based on message + context:
@@ -184,31 +202,21 @@ async def agent_chat(request: AgentChatRequest) -> StreamingResponse:
     - Add feature (files exist, user wants something new)
     - Fix bug (files exist, user reports issue)
     - Answer question (no code change needed)
+
+    Disconnecting the request cancels any in-flight generation.
     """
-    if not request.api_key or request.api_key.strip() == "":
+    if not body.api_key or body.api_key.strip() == "":
         raise HTTPException(status_code=400, detail="api_key is required.")
 
-    async def event_stream():
-        try:
-            async for event in run_workspace_chat(
-                message=request.message,
-                files=request.files,
-                history=request.history,
-                api_key=request.api_key.strip(),
-                provider=request.provider,
-            ):
-                event.pop("_full_text", None)
-                yield f"data: {json.dumps(event)}\n\n"
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Unhandled error in chat stream")
-            yield f'data: {json.dumps({"type": "error", "agent": "Pipeline", "message": str(exc)})}\n\n'
-            yield 'data: {"type": "done"}\n\n'
-
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache", "Connection": "keep-alive"},
+    pipeline = run_workspace_chat(
+        message=body.message,
+        files=body.files,
+        history=body.history,
+        api_key=body.api_key.strip(),
+        provider=body.provider,
+        discuss=body.discuss,
     )
+    return _sse_response(pipeline, request, stream_name="chat")
 
 
 # ---------------------------------------------------------------------------
