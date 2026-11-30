@@ -59,8 +59,19 @@ OM_TIMEOUT = 120.0  # CPU inference is slow
 MAX_RETRIES = 4
 RETRY_BASE_DELAY = 15  # seconds — Gemini free tier resets every 60s, start conservative
 
+# Cap on simultaneous in-flight backend requests. The pipeline fans the
+# Architect/Designer/AssetArtist out concurrently; on a free Gemini/Groq tier
+# three simultaneous calls trip 429s instantly. This semaphore throttles the
+# fan-out at the network layer (so it covers any concurrency, not just that one
+# spot) while leaving the backoff `sleep` *outside* the held slot — a
+# rate-limited agent releases its slot while waiting instead of blocking peers.
+OM_MAX_CONCURRENCY = max(1, int(os.environ.get("OM_MAX_CONCURRENCY", "2")))
+
 # Shared async HTTP client (created once, reused across requests)
 _http_client: httpx.AsyncClient | None = None
+
+# Lazily-created concurrency gate, bound to the running loop on first use.
+_backend_semaphore: asyncio.Semaphore | None = None
 
 
 def get_http_client() -> httpx.AsyncClient:
@@ -68,6 +79,18 @@ def get_http_client() -> httpx.AsyncClient:
     if _http_client is None or _http_client.is_closed:
         _http_client = httpx.AsyncClient(timeout=httpx.Timeout(180.0))
     return _http_client
+
+
+def get_backend_semaphore() -> asyncio.Semaphore:
+    """Return the shared backend-concurrency gate, creating it on first use.
+
+    Created lazily (not at import) so it binds to the event loop actually
+    running the app rather than whatever loop happens to be current at import.
+    """
+    global _backend_semaphore
+    if _backend_semaphore is None:
+        _backend_semaphore = asyncio.Semaphore(OM_MAX_CONCURRENCY)
+    return _backend_semaphore
 
 
 # ---------------------------------------------------------------------------
@@ -149,16 +172,21 @@ class BaseAgent(ABC):
             while attempt <= MAX_RETRIES:
                 full_text = ""
                 try:
-                    async for chunk in self._stream_backend(
-                        backend, user_message, api_key, provider
-                    ):
-                        full_text += chunk
-                        yield {
-                            "type": "agent_output",
-                            "agent": self.name,
-                            "emoji": self.emoji,
-                            "chunk": chunk,
-                        }
+                    # Hold a concurrency slot only for the active stream. If this
+                    # attempt raises, the `async with` releases the slot as the
+                    # exception propagates — so the backoff sleep below runs
+                    # *outside* the gate and a waiting agent doesn't block peers.
+                    async with get_backend_semaphore():
+                        async for chunk in self._stream_backend(
+                            backend, user_message, api_key, provider
+                        ):
+                            full_text += chunk
+                            yield {
+                                "type": "agent_output",
+                                "agent": self.name,
+                                "emoji": self.emoji,
+                                "chunk": chunk,
+                            }
                     succeeded = True
                     break  # backend succeeded
 

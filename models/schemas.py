@@ -57,6 +57,15 @@ class AgentChatRequest(BaseModel):
         default_factory=list,
         description="Prior conversation turns: [{role, content}, ...]",
     )
+    discuss: bool = Field(
+        default=True,
+        description=(
+            "Plan-first mode. When true (default), a fresh idea is first "
+            "enhanced into a proposal with directional options for the user to "
+            "confirm before any code is built. When false, a fresh idea builds "
+            "immediately (the legacy one-shot behavior)."
+        ),
+    )
 
 
 class OutputFile(BaseModel):
@@ -145,6 +154,12 @@ class FinalOutputEvent(SSEEventBase):
 
 class DoneEvent(SSEEventBase):
     type: Literal["done"] = "done"
+
+
+class CancelledEvent(SSEEventBase):
+    type: Literal["cancelled"] = "cancelled"
+    agent: str
+    message: str
 
 
 class ErrorEvent(SSEEventBase):

@@ -114,6 +114,7 @@ works, falling back down the chain. Configured via env vars:
 | `OM_ROUTER_MODE` | `hybrid` | `frontier` (brains + style → frontier, Om last), `hybrid` (brains → frontier; style/chat → Om first), `om` (Om first everywhere) |
 | `ANTHROPIC_API_KEY` | *(unset)* | When set, Claude joins the frontier tier ahead of the user's provider. Unset → fully backward-compatible (provider + Om only). |
 | `ANTHROPIC_MODEL` | `claude-opus-4-8` | Claude model ID used when routed to Claude (adaptive thinking, streamed). |
+| `OM_MAX_CONCURRENCY` | `2` | Max simultaneous in-flight backend requests. Caps the parallel Architect/Designer/AssetArtist fan-out so free-tier providers don't 429. Backoff waits release their slot, so a rate-limited agent never blocks its peers. |
 
 The user's `provider` key is always present in every chain, so a request never
 hard-fails because a preferred backend is down.
@@ -132,6 +133,18 @@ hard-fails because a preferred backend is down.
 | `final_output` | `files[]`, `summary` | Complete file list |
 | `done` | — | Stream closed |
 | `error` | `agent`, `message` | Error occurred |
+| `cancelled` | `agent`, `message` | Client disconnected — generation stopped early |
+
+**Cancellation.** Disconnecting the HTTP request (navigating away, calling
+`AbortController.abort()`, or closing the `EventSource`) stops the pipeline: the
+server detects the drop at the next event boundary, tears down in-flight model
+streams, and emits a final `cancelled` event.
+
+**Per-agent error recovery.** If a *critical* agent (Orchestrator, Coder) fails
+on every backend, the build aborts cleanly with an `error` + `done` instead of
+shipping a broken result. If an *optional* agent (Architect, Designer, Asset
+Artist) fails — or raises — the pipeline notes it and continues, so one flaky
+parallel call can't sink the whole build.
 
 ## Deploying
 

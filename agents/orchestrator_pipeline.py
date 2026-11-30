@@ -41,6 +41,40 @@ logger = logging.getLogger(__name__)
 MAX_REPAIR_ITERATIONS = 2
 
 
+async def _consume_agent(
+    agent_gen: AsyncGenerator[dict, None], outcome: dict[str, Any]
+) -> AsyncGenerator[dict, None]:
+    """Forward an agent's events while recording its outcome into ``outcome``.
+
+    A fully-failed agent does not raise — ``BaseAgent._stream_events`` catches
+    every backend failure and emits an ``error`` event with no ``agent_done``.
+    So we detect failure by watching the event stream: ``outcome['text']`` holds
+    the final text (empty if it failed) and ``outcome['failed']`` flags that all
+    backends were exhausted. Callers decide whether that failure is fatal.
+    """
+    outcome.setdefault("text", "")
+    outcome.setdefault("failed", False)
+    async for event in agent_gen:
+        etype = event.get("type")
+        if etype == "agent_done":
+            outcome["text"] = event.pop("_full_text", "")
+        elif etype == "error":
+            outcome["failed"] = True
+        yield event
+
+
+def _abort_event(agent_name: str) -> dict:
+    """A user-facing note explaining why a critical agent stopped the build."""
+    return {
+        "type": "error",
+        "agent": "Pipeline",
+        "message": (
+            f"{agent_name} could not complete and no fallback succeeded, so the "
+            "build was stopped. Please retry, or switch provider in ⚙️ Settings."
+        ),
+    }
+
+
 async def run_pipeline(
     user_prompt: str,
     api_key: str,
@@ -77,13 +111,20 @@ async def run_pipeline(
         "message": "Analyzing your request and creating a task brief…",
     }
 
-    orchestrator_text = ""
-    async for event in orchestrator.run(context, api_key, provider):
-        if event.get("type") == "agent_done":
-            orchestrator_text = event.pop("_full_text", "")
+    orch_outcome: dict[str, Any] = {}
+    async for event in _consume_agent(
+        orchestrator.run(context, api_key, provider), orch_outcome
+    ):
         yield event
 
-    context["orchestrator_output"] = orchestrator_text
+    # Orchestrator is critical — it produces the task brief every later agent
+    # reads. Without it there's nothing to build, so stop cleanly.
+    if orch_outcome["failed"]:
+        yield _abort_event(orchestrator.name)
+        yield {"type": "done"}
+        return
+
+    context["orchestrator_output"] = orch_outcome["text"]
 
     # ------------------------------------------------------------------
     # 2. Architect + Designer + Asset Artist in parallel
@@ -95,38 +136,58 @@ async def run_pipeline(
         "message": "Architect, Designer, and Asset Artist working in parallel…",
     }
 
-    architect_text = ""
-    designer_text = ""
-    asset_artist_text = ""
-
     architect_events: list[dict] = []
     designer_events: list[dict] = []
     asset_artist_events: list[dict] = []
 
     async def _collect(agent_gen: AsyncGenerator[dict, None], out: list[dict]) -> None:
-        async for ev in agent_gen:
-            out.append(ev)
+        # Buffer events; a crash here must not cancel sibling agents, so we
+        # swallow unexpected exceptions into a synthetic error event (which the
+        # outcome scan below reads as "this optional agent failed").
+        try:
+            async for ev in agent_gen:
+                out.append(ev)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Parallel agent raised; continuing without it: %s", exc)
+            out.append({"type": "error", "agent": "ParallelAgent", "message": str(exc)})
 
+    # return_exceptions keeps one failing task from cancelling its peers.
     await asyncio.gather(
         _collect(architect.run(context, api_key, provider), architect_events),
         _collect(designer.run(context, api_key, provider), designer_events),
         _collect(asset_artist.run(context, api_key, provider), asset_artist_events),
+        return_exceptions=True,
     )
 
-    # Emit events in order: architect → designer → asset artist
-    for event in architect_events:
-        if event.get("type") == "agent_done":
-            architect_text = event.pop("_full_text", "")
-        yield event
+    # Architect, Designer, and AssetArtist are OPTIONAL — the Coder can still
+    # build from the brief alone. If one failed, emit a note and carry on with
+    # empty context for that slice rather than aborting the whole build.
+    def _drain(events: list[dict], label: str) -> str:
+        text = ""
+        failed = False
+        for event in events:
+            etype = event.get("type")
+            if etype == "agent_done":
+                text = event.pop("_full_text", "")
+            elif etype == "error":
+                failed = True
+            yield_buffer.append(event)
+        if failed and not text:
+            yield_buffer.append({
+                "type": "agent_thinking",
+                "agent": "Pipeline",
+                "emoji": "⚠️",
+                "message": f"{label} was unavailable — continuing without it.",
+            })
+        return text
 
-    for event in designer_events:
-        if event.get("type") == "agent_done":
-            designer_text = event.pop("_full_text", "")
-        yield event
-
-    for event in asset_artist_events:
-        if event.get("type") == "agent_done":
-            asset_artist_text = event.pop("_full_text", "")
+    # Emit events in order: architect → designer → asset artist. _drain appends
+    # to yield_buffer (a generator can't yield from a nested def), then we flush.
+    yield_buffer: list[dict] = []
+    architect_text = _drain(architect_events, architect.name)
+    designer_text = _drain(designer_events, designer.name)
+    asset_artist_text = _drain(asset_artist_events, asset_artist.name)
+    for event in yield_buffer:
         yield event
 
     context["architect_output"] = architect_text
@@ -143,13 +204,17 @@ async def run_pipeline(
         "message": "Writing complete code with assets, design, and architecture…",
     }
 
-    coder_text = ""
-    async for event in coder.run(context, api_key, provider):
-        if event.get("type") == "agent_done":
-            coder_text = event.pop("_full_text", "")
+    coder_outcome: dict[str, Any] = {}
+    async for event in _consume_agent(coder.run(context, api_key, provider), coder_outcome):
         yield event
 
-    context["coder_output"] = coder_text
+    # Coder is critical — it writes the actual code. No code, no deliverable.
+    if coder_outcome["failed"]:
+        yield _abort_event(coder.name)
+        yield {"type": "done"}
+        return
+
+    context["coder_output"] = coder_outcome["text"]
 
     # ------------------------------------------------------------------
     # 4. Reviewer — produces the first candidate build. We intercept its
@@ -172,6 +237,24 @@ async def run_pipeline(
             candidate_summary = event.get("summary", candidate_summary)
             continue
         yield event
+
+    # Reviewer is critical, but it parses the Coder's output as a fallback, so a
+    # Reviewer backend failure usually still yields files. Only if we end up with
+    # NOTHING shippable do we recover by parsing the Coder's raw output directly;
+    # if even that is empty, there is no deliverable — abort cleanly.
+    if not candidate_files:
+        logger.warning("Reviewer produced no files — recovering from Coder output")
+        candidate_files = parse_files(coder_outcome["text"])
+        if not candidate_files:
+            yield _abort_event(reviewer.name)
+            yield {"type": "done"}
+            return
+        yield {
+            "type": "agent_thinking",
+            "agent": "Pipeline",
+            "emoji": "⚠️",
+            "message": "Reviewer was unavailable — shipping the Coder's output directly.",
+        }
 
     # ------------------------------------------------------------------
     # 5. Verify → Repair loop (agentic self-correction)
