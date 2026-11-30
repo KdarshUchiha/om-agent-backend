@@ -224,9 +224,13 @@ async def agent_chat(body: AgentChatRequest, request: Request) -> StreamingRespo
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
+    # Local dev only: bind to loopback. Hosted deploys (Dockerfile, Procfile,
+    # railway.toml, render.yaml) start uvicorn themselves behind the platform's
+    # proxy. To reach a dev server from another machine, use an SSH tunnel
+    # (ssh -L 8000:127.0.0.1:8000 <host>) instead of widening this bind.
     uvicorn.run(
         "main:app",
-        host="0.0.0.0",
+        host="127.0.0.1",
         port=8000,
         reload=True,
         log_level="info",
